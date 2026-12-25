@@ -14,6 +14,9 @@
 #define LED_PIN             GPIO_NUM_8
 #define LED_STRIP_BLINK_MAX 1
 
+// Пауза між спробами повернутися в мережу після невдалого запуску
+#define START_RETRY_DELAY_MS 3000
+
 static const char *TAG = "ESP_ZB_LIGHT";
 static led_strip_handle_t led_strip;
 
@@ -113,6 +116,11 @@ static esp_err_t deferred_driver_init(void)
     return ESP_OK;
 }
 
+static void bdb_retry_cb(uint8_t mode)
+{
+    esp_zb_bdb_start_top_level_commissioning(mode);
+}
+
 /**
  * @brief Обробник сигналів Zigbee стеку
  */
@@ -138,11 +146,9 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
             }
         } else {
             ESP_LOGW(TAG, "Failed to initialize Zigbee stack (status: %s)", esp_err_to_name(err_status));
-            /* Якщо ініціалізація не вдалася (наприклад, через NVS), спробуємо повний скид */
-            if (err_status == ESP_FAIL) {
-                ESP_LOGE(TAG, "Critical stack failure, performing factory reset...");
-                esp_zb_factory_reset();
-            }
+            /* Координатор може бути ще недоступний (наприклад, після зникнення світла).
+             * Мережу не стираємо, а пробуємо повернутися ще раз. */
+            esp_zb_scheduler_alarm(bdb_retry_cb, ESP_ZB_BDB_MODE_INITIALIZATION, START_RETRY_DELAY_MS);
         }
         break;
     case ESP_ZB_BDB_SIGNAL_STEERING:
