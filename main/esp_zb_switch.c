@@ -76,6 +76,8 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
 static void zb_buttons_handler(switch_func_pair_t *button_func_pair)
 {
     if (button_func_pair->func == SWITCH_ONOFF_TOGGLE_CONTROL) {
+        /* Кнопка працює у власній задачі, тому доступ до стеку Zigbee лише під його блокуванням. */
+        esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_attr_t *attr = esp_zb_zcl_get_attribute(HA_ONOFF_SWITCH_ENDPOINT, 
                                                            ESP_ZB_ZCL_CLUSTER_ID_ON_OFF, 
                                                            ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, 
@@ -94,13 +96,20 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair)
             ESP_LOGI(TAG, "Physical button toggle: %d -> %d", current_state, new_state);
             set_led_state(new_state);
         }
+        esp_zb_lock_release();
     }
 }
 
+/* Викликається після приєднання до мережі та після кожного перезапуску; кнопку налаштовує один раз. */
 static esp_err_t deferred_driver_init(void)
 {
+    static bool initialized = false;
+    if (initialized) {
+        return ESP_OK;
+    }
     ESP_RETURN_ON_FALSE(switch_driver_init(button_func_pair, PAIR_SIZE(button_func_pair), zb_buttons_handler), 
                         ESP_FAIL, TAG, "Failed to initialize switch driver");
+    initialized = true;
     return ESP_OK;
 }
 
@@ -124,6 +133,8 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
             ESP_LOGI(TAG, "Device started up %s", esp_zb_bdb_is_factory_new() ? "factory-new" : "rejoined");
             if (esp_zb_bdb_is_factory_new()) {
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+            } else {
+                deferred_driver_init();
             }
         } else {
             ESP_LOGW(TAG, "Failed to initialize Zigbee stack (status: %s)", esp_err_to_name(err_status));
