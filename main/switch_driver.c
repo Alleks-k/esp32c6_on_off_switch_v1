@@ -44,6 +44,8 @@ static void switch_driver_button_detected(void *arg)
     switch_func_pair_t button_func_pair;
     static switch_state_t switch_state = SWITCH_IDLE;
     bool evt_flag = false;
+    bool long_press = false;
+    TickType_t pressed_at = 0;
 
     for (;;) {
         /* check if there is any queue received, if yes read out the button_func_pair */
@@ -57,12 +59,23 @@ static void switch_driver_button_detected(void *arg)
             switch (switch_state) {
             case SWITCH_IDLE:
                 switch_state = (value == GPIO_INPUT_LEVEL_ON) ? SWITCH_PRESS_DETECTED : SWITCH_IDLE;
+                pressed_at = xTaskGetTickCount();
+                long_press = false;
                 break;
             case SWITCH_PRESS_DETECTED:
                 switch_state = (value == GPIO_INPUT_LEVEL_ON) ? SWITCH_PRESS_DETECTED : SWITCH_RELEASE_DETECTED;
+                if (!long_press && switch_state == SWITCH_PRESS_DETECTED &&
+                    xTaskGetTickCount() - pressed_at >= pdMS_TO_TICKS(SWITCH_LONG_PRESS_MS)) {
+                    long_press = true;
+                    button_func_pair.func = SWITCH_LONG_PRESS_REACHED;
+                    (*func_ptr)(&button_func_pair);
+                }
                 break;
             case SWITCH_RELEASE_DETECTED:
                 switch_state = SWITCH_IDLE;
+                if (long_press) {
+                    button_func_pair.func = SWITCH_LONG_PRESS_RELEASED;
+                }
                 /* callback to button_handler */
                 (*func_ptr)(&button_func_pair);
                 break;

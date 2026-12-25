@@ -16,6 +16,8 @@
 
 // Пауза між спробами повернутися в мережу після невдалого запуску
 #define START_RETRY_DELAY_MS 3000
+// Пауза між спробами знайти мережу для нової лампи
+#define JOIN_RETRY_DELAY_MS 1000
 
 static const char *TAG = "ESP_ZB_LIGHT";
 static led_strip_handle_t led_strip;
@@ -100,19 +102,27 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair)
             set_led_state(new_state);
         }
         esp_zb_lock_release();
+    } else if (button_func_pair->func == SWITCH_LONG_PRESS_REACHED) {
+        /* Червоний: кнопку можна відпустити, лампа забуде мережу. */
+        ESP_LOGW(TAG, "Button held, release it to forget the network");
+        esp_zb_lock_acquire(portMAX_DELAY);
+        led_strip_set_pixel(led_strip, 0, 255, 0, 0);
+        led_strip_refresh(led_strip);
+        esp_zb_lock_release();
+    } else if (button_func_pair->func == SWITCH_LONG_PRESS_RELEASED) {
+        /* Лише після відпускання: перезапуск із натиснутою BOOT залишив би плату в режимі прошивання. */
+        ESP_LOGW(TAG, "Forgetting the network and restarting");
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_factory_reset();
+        esp_zb_lock_release();
     }
 }
 
-/* Викликається після приєднання до мережі та після кожного перезапуску; кнопку налаштовує один раз. */
+/* Викликається один раз, щойно стек готовий: кнопка має працювати й без мережі. */
 static esp_err_t deferred_driver_init(void)
 {
-    static bool initialized = false;
-    if (initialized) {
-        return ESP_OK;
-    }
     ESP_RETURN_ON_FALSE(switch_driver_init(button_func_pair, PAIR_SIZE(button_func_pair), zb_buttons_handler), 
                         ESP_FAIL, TAG, "Failed to initialize switch driver");
-    initialized = true;
     return ESP_OK;
 }
 
@@ -133,6 +143,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
     switch (sig_type) {
     case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
         ESP_LOGI(TAG, "Initialize Zigbee stack");
+        deferred_driver_init();
         esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_INITIALIZATION);
         break;
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
@@ -141,8 +152,6 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
             ESP_LOGI(TAG, "Device started up %s", esp_zb_bdb_is_factory_new() ? "factory-new" : "rejoined");
             if (esp_zb_bdb_is_factory_new()) {
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
-            } else {
-                deferred_driver_init();
             }
         } else {
             ESP_LOGW(TAG, "Failed to initialize Zigbee stack (status: %s)", esp_err_to_name(err_status));
@@ -155,11 +164,10 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         if (err_status == ESP_OK) {
             ESP_LOGI(TAG, "Joined network successfully! PAN: 0x%04hx, Addr: 0x%04hx", 
                      esp_zb_get_pan_id(), esp_zb_get_short_address());
-            deferred_driver_init();
         } else {
             ESP_LOGI(TAG, "Network steering was not successful (status: %s), retrying...", esp_err_to_name(err_status));
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+            /* Не чекаємо тут: пауза в задачі Zigbee затримувала б кнопку. */
+            esp_zb_scheduler_alarm(bdb_retry_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, JOIN_RETRY_DELAY_MS);
         }
         break;
     

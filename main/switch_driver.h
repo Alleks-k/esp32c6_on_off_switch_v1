@@ -13,6 +13,8 @@ extern "C" {
 
 #define ESP_INTR_FLAG_DEFAULT 0
 
+#define SWITCH_LONG_PRESS_MS 10000
+
 #define PAIR_SIZE(TYPE_STR_PAIR) (sizeof(TYPE_STR_PAIR) / sizeof(TYPE_STR_PAIR[0]))
 
 typedef enum {
@@ -31,6 +33,8 @@ typedef enum {
     SWITCH_LEVEL_DOWN_CONTROL,
     SWITCH_LEVEL_CYCLE_CONTROL,
     SWITCH_COLOR_CONTROL,
+    SWITCH_LONG_PRESS_REACHED,  /* кнопку утримують SWITCH_LONG_PRESS_MS */
+    SWITCH_LONG_PRESS_RELEASED, /* кнопку відпустили після довгого утримання */
 } switch_func_t;
 
 typedef struct {
@@ -45,7 +49,8 @@ typedef void (*esp_switch_callback_t)(switch_func_pair_t *param);
  *
  * @param button_func_pair      pointer of the button pair.
  * @param button_num            number of button pair.
- * @param cb                    callback pointer.
+ * @param cb                    callback pointer. A short press reports the function of the pair, on release.
+ *                              A long press reports SWITCH_LONG_PRESS_REACHED and, on release, SWITCH_LONG_PRESS_RELEASED.
  */
 bool switch_driver_init(switch_func_pair_t *button_func_pair, uint8_t button_num, esp_switch_callback_t cb);
 
