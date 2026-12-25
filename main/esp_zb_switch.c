@@ -102,6 +102,19 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair)
             set_led_state(new_state);
         }
         esp_zb_lock_release();
+    } else if (button_func_pair->func == SWITCH_LONG_PRESS_REACHED) {
+        /* Червоний: кнопку можна відпустити, лампа забуде мережу. */
+        ESP_LOGW(TAG, "Button held, release it to forget the network");
+        esp_zb_lock_acquire(portMAX_DELAY);
+        led_strip_set_pixel(led_strip, 0, 255, 0, 0);
+        led_strip_refresh(led_strip);
+        esp_zb_lock_release();
+    } else if (button_func_pair->func == SWITCH_LONG_PRESS_RELEASED) {
+        /* Лише після відпускання: перезапуск із натиснутою BOOT залишив би плату в режимі прошивання. */
+        ESP_LOGW(TAG, "Forgetting the network and restarting");
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_factory_reset();
+        esp_zb_lock_release();
     }
 }
 
