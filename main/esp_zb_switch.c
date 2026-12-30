@@ -4,6 +4,7 @@
 #include "esp_err.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "led_strip.h"
 #include "ha/esp_zigbee_ha_standard.h"
@@ -19,8 +20,23 @@
 // Пауза між спробами знайти мережу для нової лампи
 #define JOIN_RETRY_DELAY_MS 1000
 
+// Межі яскравості за стандартом Zigbee для ламп. На мінімумі команда «з увімкненням» вимикає лампу.
+#define LEVEL_MIN 1
+#define LEVEL_MAX 254
+// Повзунок шле багато змін поспіль, а ресурс flash обмежений: зберігаємо лише останню
+#define LEVEL_SAVE_DELAY_MS 3000
+// За цей час стек виконає команду, яка ввімкнула лампу, і встановить її яскравість
+#define LEVEL_RESTORE_DELAY_MS 100
+#define LEVEL_NVS_NAMESPACE "lamp"
+#define LEVEL_NVS_KEY       "level"
+
 static const char *TAG = "ESP_ZB_LIGHT";
 static led_strip_handle_t led_strip;
+
+/* Доступ лише із задачі Zigbee або під її блокуванням. */
+static bool light_on;
+static uint8_t light_level = LEVEL_MAX;
+static uint8_t saved_level = LEVEL_MAX;
 
 typedef struct light_bulb_device_params_s {
     esp_zb_ieee_addr_t ieee_addr;
@@ -33,18 +49,97 @@ static switch_func_pair_t button_func_pair[] = {
 };
 
 /**
- * @brief Допоміжна функція для встановлення кольору LED
+ * @brief Показати стан і яскравість лампи на LED
  */
-static void set_led_state(bool on)
+static void update_led(void)
 {
-    if (on) {
-        /* Вмикаємо зелений колір (R:0, G:255, B:0) */
-        led_strip_set_pixel(led_strip, 0, 0, 255, 0);
+    if (light_on) {
+        /* Око сприймає яскравість нелінійно: з квадратом половина повзунка й виглядає як половина. */
+        uint32_t green = ((uint32_t)light_level * light_level * 255 + LEVEL_MAX * LEVEL_MAX - 1) / (LEVEL_MAX * LEVEL_MAX);
+        led_strip_set_pixel(led_strip, 0, 0, green, 0);
     } else {
         /* Вимикаємо (всі кольори в 0) */
         led_strip_clear(led_strip);
     }
     led_strip_refresh(led_strip);
+}
+
+static uint8_t valid_level(uint8_t level)
+{
+    return level < LEVEL_MIN ? LEVEL_MIN : level > LEVEL_MAX ? LEVEL_MAX : level;
+}
+
+static void load_level(void)
+{
+    nvs_handle_t nvs;
+    uint8_t level = LEVEL_MAX;
+    if (nvs_open(LEVEL_NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+        (void)nvs_get_u8(nvs, LEVEL_NVS_KEY, &level);
+        nvs_close(nvs);
+    }
+    saved_level = light_level = valid_level(level);
+    ESP_LOGI(TAG, "Brightness: %u", light_level);
+}
+
+static void save_level_cb(uint8_t param)
+{
+    (void)param;
+    /* Лампу погасили, опустивши яскравість до мінімуму: пам'ятаємо попередню. */
+    if (light_level == saved_level || (!light_on && light_level <= LEVEL_MIN)) {
+        return;
+    }
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(LEVEL_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, LEVEL_NVS_KEY, light_level);
+        if (err == ESP_OK) {
+            err = nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Brightness is not saved: %s", esp_err_to_name(err));
+        return;
+    }
+    saved_level = light_level;
+    ESP_LOGI(TAG, "Brightness %u saved", saved_level);
+}
+
+static void save_level_later(void)
+{
+    esp_zb_scheduler_alarm_cancel(save_level_cb, 0);
+    esp_zb_scheduler_alarm(save_level_cb, 0, LEVEL_SAVE_DELAY_MS);
+}
+
+/* Лампу, яку погасили яскравістю, увімкнули без нової яскравості: повертаємо попередню. */
+static void restore_level_cb(uint8_t param)
+{
+    (void)param;
+    if (!light_on || light_level > LEVEL_MIN || saved_level <= LEVEL_MIN) {
+        return;
+    }
+    light_level = saved_level;
+    esp_zb_zcl_set_attribute_val(HA_ONOFF_SWITCH_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL,
+                                 ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ESP_ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID,
+                                 &light_level, false);
+    update_led();
+}
+
+static void set_light_on(bool on)
+{
+    if (on && !light_on) {
+        esp_zb_scheduler_alarm_cancel(restore_level_cb, 0);
+        esp_zb_scheduler_alarm(restore_level_cb, 0, LEVEL_RESTORE_DELAY_MS);
+    }
+    light_on = on;
+    update_led();
+}
+
+static void set_light_level(uint8_t level)
+{
+    light_level = valid_level(level);
+    update_led();
+    save_level_later();
 }
 
 /**
@@ -63,7 +158,14 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
             if (set_attr_msg->attribute.data.value) {
                 bool light_state = *(bool *)set_attr_msg->attribute.data.value;
                 ESP_LOGI(TAG, "Zigbee command: LED is now %s", light_state ? "ON" : "OFF");
-                set_led_state(light_state);
+                set_light_on(light_state);
+            }
+        } else if (set_attr_msg->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL &&
+                   set_attr_msg->attribute.id == ESP_ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID) {
+
+            if (set_attr_msg->attribute.data.value) {
+                set_light_level(*(uint8_t *)set_attr_msg->attribute.data.value);
+                ESP_LOGI(TAG, "Zigbee command: brightness is now %u", light_level);
             }
         }
         break;
@@ -99,7 +201,7 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair)
                                        &new_state, false);
             
             ESP_LOGI(TAG, "Physical button toggle: %d -> %d", current_state, new_state);
-            set_led_state(new_state);
+            set_light_on(new_state);
         }
         esp_zb_lock_release();
     } else if (button_func_pair->func == SWITCH_LONG_PRESS_REACHED) {
@@ -185,6 +287,31 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
     }
 }
 
+/* Стандартна лампа On/Off і до неї Level Control. */
+static esp_zb_ep_list_t *create_light_endpoint(void)
+{
+    esp_zb_on_off_light_cfg_t light_cfg = ESP_ZB_DEFAULT_ON_OFF_LIGHT_CONFIG();
+    esp_zb_cluster_list_t *clusters = esp_zb_on_off_light_clusters_create(&light_cfg);
+
+    esp_zb_level_cluster_cfg_t level_cfg = {.current_level = light_level};
+    uint8_t min_level = LEVEL_MIN;
+    uint8_t max_level = LEVEL_MAX;
+    esp_zb_attribute_list_t *level = esp_zb_level_cluster_create(&level_cfg);
+    ESP_ERROR_CHECK(esp_zb_level_cluster_add_attr(level, ESP_ZB_ZCL_ATTR_LEVEL_CONTROL_MIN_LEVEL_ID, &min_level));
+    ESP_ERROR_CHECK(esp_zb_level_cluster_add_attr(level, ESP_ZB_ZCL_ATTR_LEVEL_CONTROL_MAX_LEVEL_ID, &max_level));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_level_cluster(clusters, level, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
+
+    esp_zb_endpoint_config_t endpoint_cfg = {
+        .endpoint = HA_ONOFF_SWITCH_ENDPOINT,
+        .app_profile_id = ESP_ZB_AF_HA_PROFILE_ID,
+        .app_device_id = ESP_ZB_HA_DIMMABLE_LIGHT_DEVICE_ID,
+        .app_device_version = 0,
+    };
+    esp_zb_ep_list_t *endpoints = esp_zb_ep_list_create();
+    ESP_ERROR_CHECK(esp_zb_ep_list_add_ep(endpoints, clusters, endpoint_cfg));
+    return endpoints;
+}
+
 static void esp_zb_task(void *pvParameters)
 {
     /* Ініціалізація адресного світлодіода (led_strip) */
@@ -213,8 +340,8 @@ static void esp_zb_task(void *pvParameters)
     };
     esp_zb_init(&zb_nwk_cfg);
     
-    esp_zb_on_off_light_cfg_t light_cfg = ESP_ZB_DEFAULT_ON_OFF_LIGHT_CONFIG();
-    esp_zb_ep_list_t *esp_zb_ep_list = esp_zb_on_off_light_ep_create(HA_ONOFF_SWITCH_ENDPOINT, &light_cfg);
+    load_level();
+    esp_zb_ep_list_t *esp_zb_ep_list = create_light_endpoint();
     
     zcl_basic_manufacturer_info_t info = {
         .manufacturer_name = ESP_MANUFACTURER_NAME,
