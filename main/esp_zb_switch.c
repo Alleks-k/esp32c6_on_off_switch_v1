@@ -23,10 +23,10 @@
 // Межі яскравості за стандартом Zigbee для ламп. На мінімумі команда «з увімкненням» вимикає лампу.
 #define LEVEL_MIN 1
 #define LEVEL_MAX 254
-// Повзунок шле багато змін поспіль, а ресурс flash обмежений: зберігаємо лише останню
-#define LEVEL_SAVE_DELAY_MS 3000
-// За цей час стек виконає команду, яка ввімкнула лампу, і встановить її яскравість
-#define LEVEL_RESTORE_DELAY_MS 100
+// Ресурс flash обмежений, а повзунок чи плавне згасання змінює яскравість багато разів: зберігаємо лише останню
+#define LEVEL_SAVE_DELAY_MS 10000
+// Стек встановлює яскравість через 100 мс після ввімкнення, тому перевіряємо її із запасом пізніше
+#define LEVEL_RESTORE_DELAY_MS 300
 #define LEVEL_NVS_NAMESPACE "lamp"
 #define LEVEL_NVS_KEY       "level"
 
@@ -35,8 +35,9 @@ static led_strip_handle_t led_strip;
 
 /* Доступ лише із задачі Zigbee або під її блокуванням. */
 static bool light_on;
-static uint8_t light_level = LEVEL_MAX;
+static uint8_t light_level = LEVEL_MAX; /* що показує LED; справжнє значення зберігає атрибут, див. current_level() */
 static uint8_t saved_level = LEVEL_MAX;
+static bool reset_ready; /* кнопку утримували 10 секунд: LED лишається червоним до перезапуску */
 
 typedef struct light_bulb_device_params_s {
     esp_zb_ieee_addr_t ieee_addr;
@@ -53,7 +54,9 @@ static switch_func_pair_t button_func_pair[] = {
  */
 static void update_led(void)
 {
-    if (light_on) {
+    if (reset_ready) {
+        led_strip_set_pixel(led_strip, 0, 255, 0, 0);
+    } else if (light_on) {
         /* Око сприймає яскравість нелінійно: з квадратом половина повзунка й виглядає як половина. */
         uint32_t green = ((uint32_t)light_level * light_level * 255 + LEVEL_MAX * LEVEL_MAX - 1) / (LEVEL_MAX * LEVEL_MAX);
         led_strip_set_pixel(led_strip, 0, 0, green, 0);
@@ -67,6 +70,19 @@ static void update_led(void)
 static uint8_t valid_level(uint8_t level)
 {
     return level < LEVEL_MIN ? LEVEL_MIN : level > LEVEL_MAX ? LEVEL_MAX : level;
+}
+
+/*
+ * Вимикаючи лампу, стек опускає яскравість до мінімуму і повідомляє про це, а потім мовчки повертає атрибуту попереднє
+ * значення. Тому обрану яскравість читаємо звідти, а не з останнього повідомлення.
+ */
+static uint8_t current_level(void)
+{
+    const esp_zb_zcl_attr_t *attr = esp_zb_zcl_get_attribute(HA_ONOFF_SWITCH_ENDPOINT,
+                                                             ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL,
+                                                             ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+                                                             ESP_ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID);
+    return attr && attr->data_p ? valid_level(*(const uint8_t *)attr->data_p) : light_level;
 }
 
 static void load_level(void)
@@ -85,13 +101,14 @@ static void save_level_cb(uint8_t param)
 {
     (void)param;
     /* Лампу погасили, опустивши яскравість до мінімуму: пам'ятаємо попередню. */
-    if (light_level == saved_level || (!light_on && light_level <= LEVEL_MIN)) {
+    uint8_t level = current_level();
+    if (level == saved_level || (!light_on && level <= LEVEL_MIN)) {
         return;
     }
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(LEVEL_NVS_NAMESPACE, NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
-        err = nvs_set_u8(nvs, LEVEL_NVS_KEY, light_level);
+        err = nvs_set_u8(nvs, LEVEL_NVS_KEY, level);
         if (err == ESP_OK) {
             err = nvs_commit(nvs);
         }
@@ -101,8 +118,8 @@ static void save_level_cb(uint8_t param)
         ESP_LOGW(TAG, "Brightness is not saved: %s", esp_err_to_name(err));
         return;
     }
-    saved_level = light_level;
-    ESP_LOGI(TAG, "Brightness %u saved", saved_level);
+    saved_level = level;
+    ESP_LOGI(TAG, "Brightness %u saved", level);
 }
 
 static void save_level_later(void)
@@ -115,7 +132,7 @@ static void save_level_later(void)
 static void restore_level_cb(uint8_t param)
 {
     (void)param;
-    if (!light_on || light_level > LEVEL_MIN || saved_level <= LEVEL_MIN) {
+    if (!light_on || current_level() > LEVEL_MIN || saved_level <= LEVEL_MIN) {
         return;
     }
     light_level = saved_level;
@@ -130,6 +147,7 @@ static void set_light_on(bool on)
     if (on && !light_on) {
         esp_zb_scheduler_alarm_cancel(restore_level_cb, 0);
         esp_zb_scheduler_alarm(restore_level_cb, 0, LEVEL_RESTORE_DELAY_MS);
+        light_level = current_level();
     }
     light_on = on;
     update_led();
@@ -208,8 +226,8 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair)
         /* Червоний: кнопку можна відпустити, лампа забуде мережу. */
         ESP_LOGW(TAG, "Button held, release it to forget the network");
         esp_zb_lock_acquire(portMAX_DELAY);
-        led_strip_set_pixel(led_strip, 0, 255, 0, 0);
-        led_strip_refresh(led_strip);
+        reset_ready = true;
+        update_led();
         esp_zb_lock_release();
     } else if (button_func_pair->func == SWITCH_LONG_PRESS_RELEASED) {
         /* Лише після відпускання: перезапуск із натиснутою BOOT залишив би плату в режимі прошивання. */
